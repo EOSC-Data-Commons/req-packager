@@ -92,14 +92,25 @@ impl From<DatasetInfo> for grpc::DatasetInfo {
     }
 }
 
+/// Everything the matchmaker knows about how to locate a dataset's files. The
+/// request-packager (rather than the matchmaker) decides which of these to use:
+/// the `record_identifier` + `harvest_url` pair is filedb's unique key, while
+/// `url` is the dataset's canonical URL and the fallback for a datahugger crawl.
+#[derive(Clone, Debug, Default)]
+pub struct DatasetLocator {
+    pub url: String,
+    pub record_identifier: Option<String>,
+    pub harvest_url: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait DataSource: Send + Sync + 'static {
     // get dataset information
-    async fn get_dataset_info(&self, uuid: &str) -> anyhow::Result<DatasetInfo>;
+    async fn get_dataset_info(&self, locator: &DatasetLocator) -> anyhow::Result<DatasetInfo>;
     /// list files in the dataset
     /// # Errors
     /// ???
-    async fn list_files(&self, uuid: &str) -> anyhow::Result<BoxStream<'static, FileEntry>>;
+    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<BoxStream<'static, FileEntry>>;
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -219,11 +230,16 @@ impl DatasetService for DataRelayer {
             // INIT Phase
             let req = request.get_ref();
             let url = &req.url;
+            let locator = DatasetLocator {
+                url: req.url.clone(),
+                record_identifier: req.record_identifier.clone(),
+                harvest_url: req.harvest_url.clone(),
+            };
 
             // TODO:
             // NOTE: datasets are with versions
             // while files are with modified/updated timestamps.
-            let dataset_info = match data_source.get_dataset_info(url).await {
+            let dataset_info = match data_source.get_dataset_info(&locator).await {
                 Ok(info) => info,
                 Err(err) => {
                     let err = BrowseError {
@@ -264,7 +280,7 @@ impl DatasetService for DataRelayer {
             // Browsing, keep on sending file info of the dataset asynchronously
             // NOTE: here it assume list_files return a stream, this assumption comes from
             // datahugger functionality. For DB might better use another mechanism.
-            let files = match data_source.list_files(url).await {
+            let files = match data_source.list_files(&locator).await {
                 Ok(files) => files,
                 Err(err) => {
                     tracing::error!("cannot resolve files from url: {url}");
@@ -404,11 +420,16 @@ impl DatasetService for DataRelayer {
             let uuid = &req.uuid;
             let url_datarepo = &req.url_datarepo;
             let id = &req.id_dataset;
+            let locator = DatasetLocator {
+                url: uuid.clone(),
+                record_identifier: None,
+                harvest_url: None,
+            };
 
             // TODO:
             // NOTE: datasets are with versions
             // while files are with modified/updated timestamps.
-            let dataset_info = match data_source.get_dataset_info(uuid).await {
+            let dataset_info = match data_source.get_dataset_info(&locator).await {
                 Ok(info) => info,
                 Err(err) => {
                     let err = BrowseError {
@@ -447,7 +468,7 @@ impl DatasetService for DataRelayer {
             .ok();
 
             // Browsing, keep on sending file info of the dataset asynchronously
-            let files = match data_source.list_files(uuid).await {
+            let files = match data_source.list_files(&locator).await {
                 Ok(files) => files,
                 Err(err) => {
                     let err = BrowseError {
