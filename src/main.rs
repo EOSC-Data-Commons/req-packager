@@ -102,6 +102,30 @@ impl ProgressManager for NoProgress {
     }
 }
 
+/// Derive a displayable file name from a filedb `download_url`.
+///
+/// filedb's `record_files` table only stores a download URL, there is no file
+/// path or name column, so the request-packager has to fake a path. 
+/// We use the URL's last path segment (percent-decoded) as the basename; otherwise the whole
+/// `download_url` would leak into `FileEntry.path` and the UI would render a 
+/// folder tree (`https:` -> host -> `api` -> ...).
+///
+/// TODO: the file path in filedb is not ideal. filedb should gain a real `path`
+/// column that, like datahugger, is a path relative to the dataset root, so that
+/// the filedb listing is laid out exactly the same as the datahugger one.
+fn file_name_from_download_url(download_url: &str) -> String {
+    let Ok(url) = Url::parse(download_url) else {
+        return download_url.to_string();
+    };
+    let Some(mut segments) = url.path_segments() else {
+        return download_url.to_string();
+    };
+    segments
+        .rfind(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| download_url.to_string())
+}
+
 impl DatahuggerDataSource {
     /// Query filedb for a record's files by its `record_identifier` and optional
     /// `harvest_url`. Returns `None` when filedb has no row (so the caller can
@@ -167,19 +191,24 @@ impl DatahuggerDataSource {
 
         let files: Vec<FileEntry> = rows
             .into_iter()
-            .map(|r| FileEntry {
-                download_url: Some(r.download_url.clone()),
-                path: r.download_url, // XXX: no path stored
-                is_dir: false,
-                size_bytes: r.file_size.unwrap_or(0) as u64,
-                mime_type: r.file_type,
-                checksum: r.checksum_value,
-                // XXX: should make the name consistent
-                modified_at: DateTime::<Utc>::from_timestamp(
-                    r.updated_at.unix_timestamp(),
-                    r.updated_at.nanosecond(),
-                )
-                .unwrap(),
+            .map(|r| {
+                // filedb has no path column (see `file_name_from_download_url`),
+                // so the basename is pulled out of the download URL.
+                let path = file_name_from_download_url(&r.download_url);
+                FileEntry {
+                    download_url: Some(r.download_url),
+                    path,
+                    is_dir: false,
+                    size_bytes: r.file_size.unwrap_or(0) as u64,
+                    mime_type: r.file_type,
+                    checksum: r.checksum_value,
+                    // XXX: should make the name consistent
+                    modified_at: DateTime::<Utc>::from_timestamp(
+                        r.updated_at.unix_timestamp(),
+                        r.updated_at.nanosecond(),
+                    )
+                    .unwrap(),
+                }
             })
             .collect();
 
