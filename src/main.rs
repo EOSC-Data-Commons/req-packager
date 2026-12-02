@@ -102,17 +102,54 @@ impl ProgressManager for NoProgress {
     }
 }
 
-/// Derive a displayable file name from a filedb `download_url`.
+/// The `FileEntry.path` of each filedb row, given as `(file_name, download_url)`
+/// pairs: the file's name, as the warehouse harvested it.
 ///
-/// filedb's `record_files` table only stores a download URL, there is no file
-/// path or name column, so the request-packager has to fake a path. 
-/// We use the URL's last path segment (percent-decoded) as the basename; otherwise the whole
-/// `download_url` would leak into `FileEntry.path` and the UI would render a 
-/// folder tree (`https:` -> host -> `api` -> ...).
+/// filedb stores no folder for a file (for Dataverse, `file_name` is
+/// `dataFile.filename` without its `directoryLabel`), so the listing is flat.
+/// Two files with the same name in different folders would then share a path,
+/// and the UI would show only one of them. A name that occurs more than once
+/// is therefore put under a folder named after the file's id, the last segment
+/// of its download URL (`618254/data.csv`), which keeps the name itself exact.
 ///
-/// TODO: the file path in filedb is not ideal. filedb should gain a real `path`
-/// column that, like datahugger, is a path relative to the dataset root, so that
-/// the filedb listing is laid out exactly the same as the datahugger one.
+/// TODO: filedb should gain a real `path` column that, like datahugger, is a
+/// path relative to the dataset root, so that the filedb listing is laid out
+/// exactly the same as the datahugger one.
+fn filedb_file_paths(rows: &[(&str, &str)]) -> Vec<String> {
+    let names: Vec<String> = rows
+        .iter()
+        .map(|(file_name, download_url)| filedb_file_name(file_name, download_url))
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in &names {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    names
+        .iter()
+        .zip(rows)
+        .map(|(name, (_, download_url))| {
+            if counts[name.as_str()] > 1 {
+                format!("{}/{name}", file_name_from_download_url(download_url))
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+/// A filedb row's `file_name`. A blank one, or one that is itself a URL, falls
+/// back to the last segment of `download_url`: a URL in `FileEntry.path` makes
+/// the UI render a folder tree (`https:` -> host -> `api` -> ...).
+fn filedb_file_name(file_name: &str, download_url: &str) -> String {
+    let is_url = Url::parse(file_name.trim()).is_ok_and(|url| url.has_host());
+    if file_name.trim().is_empty() || is_url {
+        return file_name_from_download_url(download_url);
+    }
+    file_name.to_string()
+}
+
+/// The last non-empty path segment of a download URL, or the whole string when
+/// it does not parse as a URL.
 fn file_name_from_download_url(download_url: &str) -> String {
     let Ok(url) = Url::parse(download_url) else {
         return download_url.to_string();
@@ -137,6 +174,7 @@ impl DatahuggerDataSource {
     ) -> anyhow::Result<Option<Vec<FileEntry>>> {
         #[derive(Debug, sqlx::FromRow)]
         struct RecordFile {
+            file_name: String,
             download_url: String,
             file_type: Option<String>,
             file_size: Option<i64>,
@@ -150,6 +188,7 @@ impl DatahuggerDataSource {
                 sqlx::query_as::<_, RecordFile>(
                     r#"
                     SELECT
+                        file_name,
                         download_url,
                         file_type,
                         file_size,
@@ -169,6 +208,7 @@ impl DatahuggerDataSource {
                 sqlx::query_as::<_, RecordFile>(
                     r#"
                     SELECT
+                        file_name,
                         download_url,
                         file_type,
                         file_size,
@@ -189,12 +229,17 @@ impl DatahuggerDataSource {
             return Ok(None);
         }
 
+        // filedb has no path column, only the file's name (see `filedb_file_paths`).
+        let paths = filedb_file_paths(
+            &rows
+                .iter()
+                .map(|r| (r.file_name.as_str(), r.download_url.as_str()))
+                .collect::<Vec<_>>(),
+        );
         let files: Vec<FileEntry> = rows
             .into_iter()
-            .map(|r| {
-                // filedb has no path column (see `file_name_from_download_url`),
-                // so the basename is pulled out of the download URL.
-                let path = file_name_from_download_url(&r.download_url);
+            .zip(paths)
+            .map(|(r, path)| {
                 FileEntry {
                     download_url: Some(r.download_url),
                     path,
