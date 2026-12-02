@@ -44,6 +44,15 @@ pub struct BrowseDatasetRequest {
 pub struct BrowseDatasetByUrlRequest {
     #[prost(string, tag = "1")]
     pub url: ::prost::alloc::string::String,
+    /// filedb record identifier, when the matchmaker knows it. Together with
+    /// `harvest_url` it is filedb's unique key for a record, used by repositories
+    /// (DABAR, SwissUbase, DaSCH, ...) that do not key files by the dataset URL.
+    #[prost(string, optional, tag = "2")]
+    pub record_identifier: ::core::option::Option<::prost::alloc::string::String>,
+    /// OAI-PMH harvest endpoint the record identifier belongs to. Only set when
+    /// `record_identifier` is set: the identifier is only unique per endpoint.
+    #[prost(string, optional, tag = "3")]
+    pub harvest_url: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BrowseDatasetResponse {

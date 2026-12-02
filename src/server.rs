@@ -10,7 +10,7 @@ use req_packager::{
         tool_service_server::{ToolService, ToolServiceServer},
         tool_state, ToolTaskHandler,
     },
-    Artifact, AuthToken, Claims, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher,
+    Artifact, AuthToken, Claims, DataRelayer, DatasetLocator, DataSource, Dataplayer, DatasetInfo, Dispatcher,
     DispatcherClient, FileEntry, HandlerId, InfoRequest, LaunchInput, LaunchRequset, RawToken,
     TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolRegistryClient, ToolSource, ToolState,
     UserId, UserInfo, Value,
@@ -58,21 +58,21 @@ impl MockDataSource {
 
 #[async_trait::async_trait]
 impl DataSource for MockDataSource {
-    async fn get_dataset_info(&self, uuid: &str) -> anyhow::Result<DatasetInfo> {
+    async fn get_dataset_info(&self, locator: &DatasetLocator) -> anyhow::Result<DatasetInfo> {
         // XXX: very fragile to use url+id, should be a PID or other primary key in DB.
-        match self.datasets.get(uuid) {
+        match self.datasets.get(&locator.url) {
             Some(dataset) => {
                 let info = dataset.info.clone();
                 Ok(info.into())
             }
             _ => {
-                anyhow::bail!("didn't find the dataset with {:?}", uuid)
+                anyhow::bail!("didn't find the dataset with {:?}", locator.url)
             }
         }
     }
 
-    async fn list_files(&self, uuid: &str) -> anyhow::Result<BoxStream<'static, FileEntry>> {
-        match self.datasets.get(uuid) {
+    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<BoxStream<'static, FileEntry>> {
+        match self.datasets.get(&locator.url) {
             Some(dataset) => {
                 let files = dataset
                     .files
@@ -87,7 +87,7 @@ impl DataSource for MockDataSource {
                 Ok(stream)
             }
             _ => {
-                anyhow::bail!("didn't find the dataset with {:?}", uuid)
+                anyhow::bail!("didn't find the dataset with {:?}", locator.url)
             }
         }
     }
