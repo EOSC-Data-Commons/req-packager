@@ -152,6 +152,7 @@ impl DataSource for DatahuggerDataSource {
                 .await
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
+        dbg!("tttt", &url);
         #[derive(Debug)]
         struct RecordFile {
             download_url: String,
@@ -691,7 +692,7 @@ impl Dispatcher for MockDispatcher {
 
         let is_vip =
             tool.types.contains(&"boutique".to_string()) && tool.types.contains(&"vip".to_string());
-        let is_cernbox = tool.types.contains(&"cernbox".to_string());
+        let is_cernbox = tool.types.contains(&"cernbox".to_string()) || tool.types.contains(&"data access".to_string());
         let is_oscar = tool.types.contains(&"oscar".to_string());
         let is_galaxy = tool.types.contains(&"galaxy_workflow".to_string())
             && tool.types.contains(&"workflowhub".to_string());
