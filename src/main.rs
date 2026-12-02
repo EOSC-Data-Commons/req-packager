@@ -17,8 +17,8 @@ use req_packager::{
     rocrate_gen::{build_rocrate_from_launch_request, VreLaunchRequest},
     Artifact, DataRelayer, DatasetLocator, DataSource, Dataplayer, DatasetInfo, Dispatcher,
     FileEntry, HandlerId, LaunchError, LaunchInput, RawToken, RenameName, SearchType, Slot, SlotTyp,
-    SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState,
-    UserId, UserInfo,
+    SlotValue, SOURCE_DATAHUGGER, SOURCE_FILEDB, TaskHandler, ToolDatabase, ToolKind, ToolMeta,
+    ToolSearch, ToolSource, ToolState, UserId, UserInfo,
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT},
@@ -278,7 +278,7 @@ impl DataSource for DatahuggerDataSource {
         Ok(info)
     }
 
-    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<BoxStream<'static, FileEntry>> {
+    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<(&'static str, BoxStream<'static, FileEntry>)> {
         // 1. filedb's unique key for a record: record identifier + harvest endpoint.
         if let (Some(record_identifier), Some(harvest_url)) = (
             locator
@@ -291,7 +291,7 @@ impl DataSource for DatahuggerDataSource {
                 .filter(|s| !s.trim().is_empty()),
         ) {
             if let Some(files) = self.query_record_files(record_identifier, Some(harvest_url)).await? {
-                return Ok(stream::iter(files).boxed());
+                return Ok((SOURCE_FILEDB, stream::iter(files).boxed()));
             }
         }
 
@@ -303,11 +303,11 @@ impl DataSource for DatahuggerDataSource {
             .or_else(|| locator.url.strip_prefix("http://doi.org/"))
             .unwrap_or(locator.url.as_str());
         if let Some(files) = self.query_record_files(record_key, None).await? {
-            return Ok(stream::iter(files).boxed());
+            return Ok((SOURCE_FILEDB, stream::iter(files).boxed()));
         }
 
         // 3. last resort: crawl the source through datahugger.
-        self.crawl_files_by_url(&locator.url).await
+        Ok((SOURCE_DATAHUGGER, self.crawl_files_by_url(&locator.url).await?))
     }
 }
 
