@@ -16,9 +16,9 @@ use req_packager::{
     },
     rocrate_gen::{build_rocrate_from_launch_request, VreLaunchRequest},
     Artifact, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher, FileEntry, HandlerId,
-    LaunchError, LaunchInput, RawToken, RenameName, SearchType, Slot, SlotTyp, SlotValue,
-    TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState, UserId,
-    UserInfo,
+    LaunchError, LaunchInput, RawToken, RecordSource, RenameName, SearchType, Slot, SlotTyp,
+    SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState,
+    UserId, UserInfo,
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT},
@@ -28,7 +28,7 @@ use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value as JsonValue;
-use sqlx::{types::time::OffsetDateTime, PgPool};
+use sqlx::{postgres::PgPoolOptions, types::time::OffsetDateTime, PgPool};
 use tonic_health::server::HealthReporter;
 
 use tokio::sync::RwLock;
@@ -53,6 +53,54 @@ impl DatahuggerDataSource {
     pub async fn new(database_url: &str) -> anyhow::Result<Self> {
         let pool = PgPool::connect(database_url).await?;
         Ok(Self { pool })
+    }
+}
+
+/// The harvested records in the metadata warehouse's datasetdb, on the same Postgres server as
+/// filedb.
+struct DatasetDb {
+    pool: PgPool,
+}
+
+impl DatasetDb {
+    /// Connects on first use, so a missing or unreachable datasetdb only fails the record matches
+    /// and never the start of the coordinator.
+    fn new(database_url: &str) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy(database_url)?;
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait::async_trait]
+impl RecordSource for DatasetDb {
+    async fn record_descriptions(
+        &self,
+        harvest_url: &str,
+        record_identifier: &str,
+    ) -> anyhow::Result<Option<JsonValue>> {
+        // `records` is unique on (endpoint_id, record_identifier) and `endpoints` on harvest_url,
+        // so this finds at most one record. Not `query!`: that would need datasetdb at build time.
+        let row: Option<Option<String>> = sqlx::query_scalar(
+            r#"
+            SELECT (r.datacite_json -> 'descriptions')::text
+            FROM records r
+            JOIN endpoints e ON e.id = r.endpoint_id
+            WHERE e.harvest_url = $1 AND r.record_identifier = $2
+            "#,
+        )
+        .bind(harvest_url)
+        .bind(record_identifier)
+        .fetch_optional(&self.pool)
+        .await
+        .context("datasetdb query failed")?;
+
+        match row {
+            None => Ok(None),
+            Some(None) => Ok(Some(JsonValue::Null)),
+            Some(Some(descriptions)) => Ok(Some(serde_json::from_str(&descriptions)?)),
+        }
     }
 }
 
@@ -1778,15 +1826,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (however there is not too much query needed, just index visiting).
     // con: the packager need to be initialized, how freq it happens to take latest list?
     //
-    let db_url = format!(
-        "postgresql://{}:{}@{}:{}/{}",
-        std::env::var("POSTGRES_USER").unwrap_or("postgres".to_string()),
-        std::env::var("POSTGRES_PASSWORD").unwrap_or("test".to_string()),
-        std::env::var("POSTGRES_ADDRESS").unwrap_or("localhost".to_string()),
-        std::env::var("POSTGRES_PORT").unwrap_or("5432".to_string()),
-        std::env::var("FILE_DB").unwrap_or("filedb".to_string()),
-    );
+    let postgres_url = |db_name: String| {
+        format!(
+            "postgresql://{}:{}@{}:{}/{}",
+            std::env::var("POSTGRES_USER").unwrap_or("postgres".to_string()),
+            std::env::var("POSTGRES_PASSWORD").unwrap_or("test".to_string()),
+            std::env::var("POSTGRES_ADDRESS").unwrap_or("localhost".to_string()),
+            std::env::var("POSTGRES_PORT").unwrap_or("5432".to_string()),
+            db_name,
+        )
+    };
+    let db_url = postgres_url(std::env::var("FILE_DB").unwrap_or("filedb".to_string()));
     let data_src = DatahuggerDataSource::new(&db_url).await?;
+    // Same server and credentials as filedb; the user needs SELECT on `records` and `endpoints`.
+    let dataset_db_url =
+        postgres_url(std::env::var("DATASET_DB").unwrap_or("datasetdb".to_string()));
+    let record_src = Arc::new(DatasetDb::new(&dataset_db_url)?);
     let data_src = Arc::new(data_src);
 
     let data_relayer = DataRelayer::new(data_src);
@@ -1802,7 +1857,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root_api = Url::from_str(&tool_registry_api).expect("invalid url");
     let tool_src = Arc::new(ToolRegistry::new(root_api));
     let tool_src_cloned = Arc::clone(&tool_src);
-    let tool_srv = ToolDatabase::new(tool_src_cloned);
+    let tool_srv = ToolDatabase::new(tool_src_cloned, record_src);
 
     let dispatcher = Arc::new(MockDispatcher::new());
     let tool_src_cloned = Arc::clone(&tool_src);

@@ -203,6 +203,14 @@ message MatchToolsByDescriptionResponse {
   repeated ToolMeta tools = 1;
 }
 
+// A harvested record, by its key in the metadata warehouse's datasetdb: the harvest URL of the
+// endpoint it came from and its identifier at that endpoint. A search hit carries both as
+// `_harvest_url` and `_record_identifier`.
+message MatchToolsByRecordRequest {
+  string harvest_url = 1;
+  string record_identifier = 2;
+}
+
 // the tool service as in front of tool-registry DB, this actually can be the packaging hub.
 service ToolService {
   // Get a specific tool by id
@@ -213,6 +221,10 @@ service ToolService {
   
   // Match tools using dataset description endpoint
   rpc MatchToolsByDescription(MatchToolsByDescriptionRequest) returns (MatchToolsByDescriptionResponse);
+
+  // Match tools on the description of a harvested record, read from datasetdb. NOT_FOUND when
+  // datasetdb has no such record; no tools when the record has no description.
+  rpc MatchToolsByRecord(MatchToolsByRecordRequest) returns (MatchToolsByDescriptionResponse);
 
   // Search tools from an input text
   rpc SearchToolsByText(SearchToolsByTextRequest) returns (SearchToolsByTextResponse);

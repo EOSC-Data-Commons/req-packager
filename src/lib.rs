@@ -41,9 +41,9 @@ use crate::grpc::{
     tool_service_server::ToolService, tool_state, BrowseDatasetByUrlRequest, BrowseToolsRequest,
     BrowseToolsResponse, DropRequest, DropResponse, GetArtifactRequest, GetArtifactResponse,
     GetStateRequest, GetStateResponse, GetToolRequest, LaunchToolRequest, LaunchToolResponse,
-    MatchToolsByDescriptionRequest, MatchToolsByDescriptionResponse, MonitorStateRequest,
-    MonitorStateResponse, QueryUserRequest, QueryUserResponse, SearchToolsByTextRequest,
-    SearchToolsByTextResponse, ToolResponse, ToolTaskHandler,
+    MatchToolsByDescriptionRequest, MatchToolsByDescriptionResponse, MatchToolsByRecordRequest,
+    MonitorStateRequest, MonitorStateResponse, QueryUserRequest, QueryUserResponse,
+    SearchToolsByTextRequest, SearchToolsByTextResponse, ToolResponse, ToolTaskHandler,
 };
 
 fn current_timestamp() -> Timestamp {
@@ -744,13 +744,118 @@ pub trait ToolSource: Send + Sync + 'static {
     async fn get_tool(&self, id: &str) -> anyhow::Result<ToolMeta>;
 }
 
+/// Harvested records of the metadata warehouse (datasetdb), for matching tools on a record's
+/// description when the caller only has the record's key.
+#[async_trait::async_trait]
+pub trait RecordSource: Send + Sync + 'static {
+    /// The `descriptions` of the record's DataCite JSON (`Value::Null` when it has none), or `None`
+    /// when there is no record with this harvest URL and identifier.
+    async fn record_descriptions(
+        &self,
+        harvest_url: &str,
+        record_identifier: &str,
+    ) -> anyhow::Result<Option<JsonValue>>;
+}
+
+/// Upper bound on the description sent for matching: every match is an LLM call in the tool
+/// registry.
+pub const MAX_MATCH_TEXT_CHARS: usize = 4000;
+
+/// The text tools are matched on: the English description, else the first one (the same pick as
+/// the `description` of a search API hit), as plain text of at most `MAX_MATCH_TEXT_CHARS`
+/// characters. `None` when there is no description to match on.
+pub fn description_for_matching(descriptions: &JsonValue) -> Option<String> {
+    fn text_of(item: &JsonValue) -> Option<&str> {
+        item.get("description").and_then(JsonValue::as_str)
+    }
+
+    let items = descriptions.as_array()?;
+    let chosen = match items
+        .iter()
+        .find(|item| item.get("lang").and_then(JsonValue::as_str) == Some("en"))
+    {
+        Some(english) => text_of(english),
+        None => items.first().and_then(text_of),
+    }?;
+
+    let text = strip_html(chosen)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(MAX_MATCH_TEXT_CHARS).collect())
+}
+
+/// Removes HTML tags and decodes the common entities, as the frontend's `stripHtml` does for the
+/// descriptions it shows. A `<` that does not open a tag (as in "p < 0.05") is kept.
+fn strip_html(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        let opens_tag = c == '<'
+            && chars
+                .peek()
+                .is_some_and(|next| next.is_ascii_alphabetic() || *next == '/' || *next == '!');
+        if !opens_tag {
+            text.push(c);
+            continue;
+        }
+        let mut tag = String::from(c);
+        let mut closed = false;
+        for t in chars.by_ref() {
+            tag.push(t);
+            if t == '>' {
+                closed = true;
+                break;
+            }
+        }
+        // A tag separates words ("a<br>b"); an unclosed one was not a tag after all.
+        text.push_str(if closed { " " } else { &tag });
+    }
+
+    // `&amp;` last, so that "&amp;lt;" becomes "&lt;" and not "<"
+    [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ]
+    .iter()
+    .fold(text, |text, (entity, decoded)| {
+        text.replace(entity, decoded)
+    })
+}
+
 pub struct ToolDatabase {
     tool_source: Arc<dyn ToolSource>,
+    record_source: Arc<dyn RecordSource>,
 }
 
 impl ToolDatabase {
-    pub fn new(src: Arc<dyn ToolSource>) -> Self {
-        Self { tool_source: src }
+    pub fn new(tool_source: Arc<dyn ToolSource>, record_source: Arc<dyn RecordSource>) -> Self {
+        Self {
+            tool_source,
+            record_source,
+        }
+    }
+
+    /// Tools for a dataset description, from the tool registry's dataset match.
+    async fn match_description(&self, text: &str) -> Result<Vec<grpc::ToolMeta>, Status> {
+        let tools = self
+            .tool_source
+            .find_tools(ToolSearch {
+                query: text,
+                limit: 6,
+                search_type: SearchType::Description,
+            })
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?;
+        Ok(tools.into_iter().map(Into::into).collect())
     }
 }
 
@@ -805,21 +910,45 @@ impl ToolService for ToolDatabase {
         req: Request<MatchToolsByDescriptionRequest>,
     ) -> Result<Response<MatchToolsByDescriptionResponse>, Status> {
         tracing::debug!("Got a request to match tools: {req:?}");
-        let text = &req.get_ref().text;
+        let tools = self.match_description(&req.get_ref().text).await?;
+        Ok(Response::new(MatchToolsByDescriptionResponse { tools }))
+    }
 
-        let tools = self
-            .tool_source
-            .find_tools(ToolSearch {
-                query: text,
-                limit: 6,
-                search_type: SearchType::Description,
-            })
+    async fn match_tools_by_record(
+        &self,
+        req: Request<MatchToolsByRecordRequest>,
+    ) -> Result<Response<MatchToolsByDescriptionResponse>, Status> {
+        tracing::debug!("Got a request to match tools for a record: {req:?}");
+        let req = req.get_ref();
+        let harvest_url = req.harvest_url.trim();
+        let record_identifier = req.record_identifier.trim();
+        if harvest_url.is_empty() || record_identifier.is_empty() {
+            return Err(Status::invalid_argument(
+                "harvest_url and record_identifier are required",
+            ));
+        }
+
+        let descriptions = self
+            .record_source
+            .record_descriptions(harvest_url, record_identifier)
             .await
-            .map_err(|err| Status::internal(err.to_string()))?;
+            .map_err(|err| {
+                // The details (host, database, role) stay in the log, not in the response.
+                tracing::error!(
+                    "reading record {record_identifier} of {harvest_url} failed: {err:#}"
+                );
+                Status::unavailable("could not read the record from datasetdb")
+            })?
+            .ok_or_else(|| Status::not_found("no record with this harvest URL and identifier"))?;
 
-        Ok(Response::new(grpc::MatchToolsByDescriptionResponse {
-            tools: tools.into_iter().map(Into::into).collect(),
-        }))
+        // A record without a description has nothing to match on.
+        let Some(text) = description_for_matching(&descriptions) else {
+            return Ok(Response::new(MatchToolsByDescriptionResponse {
+                tools: vec![],
+            }));
+        };
+        let tools = self.match_description(&text).await?;
+        Ok(Response::new(MatchToolsByDescriptionResponse { tools }))
     }
 
     async fn search_tools_by_text(
@@ -1513,5 +1642,194 @@ fn assemble_vre_request(vre: &VirtualResearchEnv) -> serde_json::Value {
         VirtualResearchEnv::BrowserNative { .. } => todo!(),
         VirtualResearchEnv::Hosted { .. } => todo!(),
         VirtualResearchEnv::HostedWithoutRes { .. } => todo!(),
+    }
+}
+
+#[cfg(test)]
+mod match_by_record_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn prefers_the_english_description() {
+        let descriptions = json!([
+            {"description": "Beschreibung", "lang": "de"},
+            {"description": "Soil aggregate breakdown.", "lang": "en"},
+        ]);
+        assert_eq!(
+            description_for_matching(&descriptions).as_deref(),
+            Some("Soil aggregate breakdown.")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_first_description() {
+        let descriptions = json!([
+            {"description": "Beschreibung", "lang": "de"},
+            {"description": "Description", "lang": "fr"},
+        ]);
+        assert_eq!(
+            description_for_matching(&descriptions).as_deref(),
+            Some("Beschreibung")
+        );
+    }
+
+    #[test]
+    fn returns_plain_text() {
+        let descriptions = json!([{
+            "description": "<p>Leaf area&nbsp;index<br/>for p < 0.05 &amp; more</p>\n\n<!-- note -->",
+        }]);
+        assert_eq!(
+            description_for_matching(&descriptions).as_deref(),
+            Some("Leaf area index for p < 0.05 & more")
+        );
+    }
+
+    #[test]
+    fn caps_the_length() {
+        let descriptions = json!([{"description": "é".repeat(MAX_MATCH_TEXT_CHARS + 10)}]);
+        let text = description_for_matching(&descriptions).unwrap();
+        assert_eq!(text.chars().count(), MAX_MATCH_TEXT_CHARS);
+    }
+
+    #[test]
+    fn nothing_to_match_without_a_description() {
+        assert_eq!(description_for_matching(&JsonValue::Null), None);
+        assert_eq!(description_for_matching(&json!([])), None);
+        assert_eq!(
+            description_for_matching(&json!([{"description": " <br> "}])),
+            None
+        );
+    }
+
+    /// Records the texts it is asked to match and finds no tools.
+    #[derive(Default)]
+    struct RecordingTools {
+        queries: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSource for RecordingTools {
+        async fn search_tools_by_text(&self, _text: &str) -> anyhow::Result<Vec<ToolMeta>> {
+            unimplemented!()
+        }
+
+        async fn find_tools(&self, search: ToolSearch<'_>) -> anyhow::Result<Vec<ToolMeta>> {
+            self.queries.lock().unwrap().push(search.query.to_string());
+            Ok(vec![])
+        }
+
+        async fn get_tool(&self, _id: &str) -> anyhow::Result<ToolMeta> {
+            unimplemented!()
+        }
+    }
+
+    /// One record, `https://example.org/oai` + `rec-1`, with the given descriptions.
+    struct OneRecord(JsonValue);
+
+    #[async_trait::async_trait]
+    impl RecordSource for OneRecord {
+        async fn record_descriptions(
+            &self,
+            harvest_url: &str,
+            record_identifier: &str,
+        ) -> anyhow::Result<Option<JsonValue>> {
+            Ok(
+                (harvest_url == "https://example.org/oai" && record_identifier == "rec-1")
+                    .then(|| self.0.clone()),
+            )
+        }
+    }
+
+    struct BrokenDb;
+
+    #[async_trait::async_trait]
+    impl RecordSource for BrokenDb {
+        async fn record_descriptions(&self, _: &str, _: &str) -> anyhow::Result<Option<JsonValue>> {
+            anyhow::bail!("password authentication failed for user \"coordinator\"")
+        }
+    }
+
+    fn request(harvest_url: &str, record_identifier: &str) -> Request<MatchToolsByRecordRequest> {
+        Request::new(MatchToolsByRecordRequest {
+            harvest_url: harvest_url.to_string(),
+            record_identifier: record_identifier.to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn matches_on_the_records_description() {
+        let tools = Arc::new(RecordingTools::default());
+        let records = Arc::new(OneRecord(
+            json!([{"description": "<b>Soil</b> data", "lang": "en"}]),
+        ));
+        let service = ToolDatabase::new(tools.clone(), records);
+
+        let response = service
+            .match_tools_by_record(request(" https://example.org/oai ", "rec-1"))
+            .await
+            .unwrap();
+
+        assert!(response.get_ref().tools.is_empty());
+        assert_eq!(
+            *tools.queries.lock().unwrap(),
+            vec!["Soil data".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_record_is_not_found() {
+        let tools = Arc::new(RecordingTools::default());
+        let service = ToolDatabase::new(tools.clone(), Arc::new(OneRecord(json!([]))));
+
+        let status = service
+            .match_tools_by_record(request("https://example.org/oai", "rec-2"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert!(tools.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn record_without_description_matches_nothing() {
+        let tools = Arc::new(RecordingTools::default());
+        let service = ToolDatabase::new(tools.clone(), Arc::new(OneRecord(JsonValue::Null)));
+
+        let response = service
+            .match_tools_by_record(request("https://example.org/oai", "rec-1"))
+            .await
+            .unwrap();
+
+        assert!(response.get_ref().tools.is_empty());
+        assert!(tools.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_key_is_invalid() {
+        let service = ToolDatabase::new(
+            Arc::new(RecordingTools::default()),
+            Arc::new(OneRecord(json!([]))),
+        );
+
+        let status = service
+            .match_tools_by_record(request("https://example.org/oai", "  "))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn database_errors_stay_out_of_the_response() {
+        let service = ToolDatabase::new(Arc::new(RecordingTools::default()), Arc::new(BrokenDb));
+
+        let status = service
+            .match_tools_by_record(request("https://example.org/oai", "rec-1"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(!status.message().contains("coordinator"));
     }
 }

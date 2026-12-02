@@ -345,6 +345,16 @@ pub struct MatchToolsByDescriptionResponse {
     #[prost(message, repeated, tag = "1")]
     pub tools: ::prost::alloc::vec::Vec<ToolMeta>,
 }
+/// A harvested record, by its key in the metadata warehouse's datasetdb: the harvest URL of the
+/// endpoint it came from and its identifier at that endpoint. A search hit carries both as
+/// `_harvest_url` and `_record_identifier`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MatchToolsByRecordRequest {
+    #[prost(string, tag = "1")]
+    pub harvest_url: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub record_identifier: ::prost::alloc::string::String,
+}
 /// the lightweight tool do not need resources can be always ready.
 /// the tool that need resource preparing, start frond preparing, and end with the resource being dropped
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1145,6 +1155,34 @@ pub mod tool_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Match tools on the description of a harvested record, read from datasetdb. NOT_FOUND when
+        /// datasetdb has no such record; no tools when the record has no description.
+        pub async fn match_tools_by_record(
+            &mut self,
+            request: impl tonic::IntoRequest<super::MatchToolsByRecordRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::MatchToolsByDescriptionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/coordinator.v1.ToolService/MatchToolsByRecord",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("coordinator.v1.ToolService", "MatchToolsByRecord"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         /// Search tools from an input text
         pub async fn search_tools_by_text(
             &mut self,
@@ -1229,6 +1267,15 @@ pub mod tool_service_server {
         async fn match_tools_by_description(
             &self,
             request: tonic::Request<super::MatchToolsByDescriptionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::MatchToolsByDescriptionResponse>,
+            tonic::Status,
+        >;
+        /// Match tools on the description of a harvested record, read from datasetdb. NOT_FOUND when
+        /// datasetdb has no such record; no tools when the record has no description.
+        async fn match_tools_by_record(
+            &self,
+            request: tonic::Request<super::MatchToolsByRecordRequest>,
         ) -> std::result::Result<
             tonic::Response<super::MatchToolsByDescriptionResponse>,
             tonic::Status,
@@ -1460,6 +1507,52 @@ pub mod tool_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = MatchToolsByDescriptionSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/coordinator.v1.ToolService/MatchToolsByRecord" => {
+                    #[allow(non_camel_case_types)]
+                    struct MatchToolsByRecordSvc<T: ToolService>(pub Arc<T>);
+                    impl<
+                        T: ToolService,
+                    > tonic::server::UnaryService<super::MatchToolsByRecordRequest>
+                    for MatchToolsByRecordSvc<T> {
+                        type Response = super::MatchToolsByDescriptionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::MatchToolsByRecordRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ToolService>::match_tools_by_record(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = MatchToolsByRecordSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

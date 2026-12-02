@@ -12,8 +12,8 @@ use req_packager::{
     },
     Artifact, AuthToken, Claims, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher,
     DispatcherClient, FileEntry, HandlerId, InfoRequest, LaunchInput, LaunchRequset, RawToken,
-    TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolRegistryClient, ToolSource, ToolState,
-    UserId, UserInfo, Value,
+    RecordSource, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolRegistryClient, ToolSearch,
+    ToolSource, ToolState, UserId, UserInfo, Value,
 };
 
 use chrono::{DateTime, Duration, Utc};
@@ -127,6 +127,22 @@ impl ToolSource for MockToolSrc {
     }
     async fn get_tool(&self, id: &str) -> anyhow::Result<ToolMeta> {
         Ok(self.tools[0].clone())
+    }
+}
+
+/// Every record has the same English description.
+struct MockRecordSrc;
+
+#[async_trait::async_trait]
+impl RecordSource for MockRecordSrc {
+    async fn record_descriptions(
+        &self,
+        _harvest_url: &str,
+        record_identifier: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        Ok(Some(json!([
+            {"description": format!("Mock dataset {record_identifier}"), "lang": "en"}
+        ])))
     }
 }
 
@@ -355,7 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = generate_tools();
     let tool_src = Arc::new(MockToolSrc::new(tools));
     let tool_src_cloned = Arc::clone(&tool_src);
-    let tool_srv = ToolDatabase::new(tool_src_cloned);
+    let tool_srv = ToolDatabase::new(tool_src_cloned, Arc::new(MockRecordSrc));
 
     let dispatcher = Arc::new(MockDispatcher::new());
     let tool_src_cloned = Arc::clone(&tool_src);
