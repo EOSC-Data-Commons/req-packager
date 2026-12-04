@@ -830,7 +830,7 @@ impl Dispatcher for MockDispatcher {
                     "FAILURE" => {
                         return Err(with_rocrate(format!("Task failed: {:?}", task_status.result)));
                     }
-                    "PENDING" => {
+                    "PENDING" | "PROGRESS" => {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
