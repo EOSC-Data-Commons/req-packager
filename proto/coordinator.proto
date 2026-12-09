@@ -294,6 +294,9 @@ message ToolTaskHandler {
 
 message LaunchToolResponse {
   string handler_id = 1;
+  // The RO-Crate that was built and submitted to the dispatcher, as a JSON string.
+  // Set on a successful launch for the client (MM).
+  optional string rocrate = 2;
 }
 
 message MonitorStateRequest {

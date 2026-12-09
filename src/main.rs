@@ -16,9 +16,9 @@ use req_packager::{
     },
     rocrate_gen::{build_rocrate_from_launch_request, VreLaunchRequest},
     Artifact, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher, FileEntry, HandlerId,
-    LaunchError, LaunchInput, RawToken, RenameName, SearchType, Slot, SlotTyp, SlotValue,
-    TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState, UserId,
-    UserInfo,
+    LaunchError, LaunchInput, LaunchOutcome, RawToken, RenameName, SearchType, Slot, SlotTyp,
+    SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState,
+    UserId, UserInfo,
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT},
@@ -557,7 +557,7 @@ impl Dispatcher for MockDispatcher {
         tool: &ToolMeta,
         input: &LaunchInput,
         api_keys: &HashMap<String, String>,
-    ) -> anyhow::Result<Uuid> {
+    ) -> anyhow::Result<LaunchOutcome> {
         // it also relates to the auth problem, who has the access to the vre? who should control
         // the permission of vre. I think it should be the vre provider and somewhere there is a
         // mapping for what eosc user can access which vres. Should this all kept in an auth server
@@ -843,7 +843,10 @@ impl Dispatcher for MockDispatcher {
                         let mut db = self.db.write().await;
                         db.entry(task_id).or_insert(task_handler);
 
-                        return Ok(task_id);
+                        return Ok(LaunchOutcome {
+                            task_id,
+                            rocrate: Some(rocrate.clone()),
+                        });
                     }
                     "FAILURE" | "DESTROYED" => {
                         let reason = task_status
@@ -966,7 +969,10 @@ impl Dispatcher for MockDispatcher {
                 let mut db = self.db.write().await;
                 db.entry(task_id).or_insert(task_handler);
 
-                return Ok(task_id);
+                return Ok(LaunchOutcome {
+                    task_id,
+                    rocrate: None,
+                });
             }
 
             let location = resp
@@ -1150,7 +1156,10 @@ impl Dispatcher for MockDispatcher {
             let mut db = self.db.write().await;
             db.entry(task_id).or_insert(task_handler);
 
-            Ok(task_id)
+            Ok(LaunchOutcome {
+                task_id,
+                rocrate: None,
+            })
         } 
     }
 

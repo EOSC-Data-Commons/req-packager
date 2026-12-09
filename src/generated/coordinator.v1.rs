@@ -487,6 +487,10 @@ pub struct ToolTaskHandler {
 pub struct LaunchToolResponse {
     #[prost(string, tag = "1")]
     pub handler_id: ::prost::alloc::string::String,
+    /// The RO-Crate that was built and submitted to the dispatcher, as a JSON string.
+    /// Set on a successful launch for the client (MM).
+    #[prost(string, optional, tag = "2")]
+    pub rocrate: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MonitorStateRequest {

@@ -11,9 +11,9 @@ use req_packager::{
         tool_state, ToolTaskHandler,
     },
     Artifact, AuthToken, Claims, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher,
-    DispatcherClient, FileEntry, HandlerId, InfoRequest, LaunchInput, LaunchRequset, RawToken,
-    TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolRegistryClient, ToolSource, ToolState,
-    UserId, UserInfo, Value,
+    DispatcherClient, FileEntry, HandlerId, InfoRequest, LaunchInput, LaunchOutcome, LaunchRequset,
+    RawToken, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolRegistryClient,
+    ToolSource, ToolState, UserId, UserInfo, Value,
 };
 
 use chrono::{DateTime, Duration, Utc};
@@ -152,7 +152,7 @@ impl Dispatcher for MockDispatcher {
         tool: &ToolMeta,
         input: &LaunchInput,
         api_keys: &HashMap<String, String>,
-    ) -> anyhow::Result<Uuid> {
+    ) -> anyhow::Result<LaunchOutcome> {
         // it also relates to the auth problem, who has the access to the vre? who should control
         // the permission of vre. I think it should be the vre provider and somewhere there is a
         // mapping for what eosc user can access which vres. Should this all kept in an auth server
@@ -180,7 +180,10 @@ impl Dispatcher for MockDispatcher {
         let mut db = self.db.write().await;
         db.entry(id).or_insert(task_handler);
 
-        Ok(id)
+        Ok(LaunchOutcome {
+            task_id: id,
+            rocrate: None,
+        })
     }
 
     async fn get_artifact(&self, handler_id: &Uuid) -> anyhow::Result<Artifact> {
