@@ -71,7 +71,7 @@ impl DataSource for MockDataSource {
         }
     }
 
-    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<BoxStream<'static, FileEntry>> {
+    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<(&'static str, BoxStream<'static, FileEntry>)> {
         match self.datasets.get(&locator.url) {
             Some(dataset) => {
                 let files = dataset
@@ -84,7 +84,7 @@ impl DataSource for MockDataSource {
                         yield file.into();
                     }
                 });
-                Ok(stream)
+                Ok(("mock", stream))
             }
             _ => {
                 anyhow::bail!("didn't find the dataset with {:?}", locator.url)

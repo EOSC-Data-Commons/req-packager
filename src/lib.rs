@@ -103,14 +103,26 @@ pub struct DatasetLocator {
     pub harvest_url: Option<String>,
 }
 
+/// Where a dataset's file listing came from. Reported back to the matchmaker so
+/// the UI can tell a filedb listing apart from a live datahugger crawl.
+pub type FileListSource = &'static str;
+
+/// filedb record lookup (`record_identifier` [+ `harvest_url`]).
+pub const SOURCE_FILEDB: FileListSource = "filedb";
+/// datahugger dynamic fetch from the source repository.
+pub const SOURCE_DATAHUGGER: FileListSource = "datahugger";
+
 #[async_trait::async_trait]
 pub trait DataSource: Send + Sync + 'static {
     // get dataset information
     async fn get_dataset_info(&self, locator: &DatasetLocator) -> anyhow::Result<DatasetInfo>;
-    /// list files in the dataset
+    /// list files in the dataset, returning which source produced the listing.
     /// # Errors
     /// ???
-    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<BoxStream<'static, FileEntry>>;
+    async fn list_files(
+        &self,
+        locator: &DatasetLocator,
+    ) -> anyhow::Result<(FileListSource, BoxStream<'static, FileEntry>)>;
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -236,52 +248,13 @@ impl DatasetService for DataRelayer {
                 harvest_url: req.harvest_url.clone(),
             };
 
-            // TODO:
-            // NOTE: datasets are with versions
-            // while files are with modified/updated timestamps.
-            let dataset_info = match data_source.get_dataset_info(&locator).await {
-                Ok(info) => info,
-                Err(err) => {
-                    let err = BrowseError {
-                        code: ErrorCode::UnavailableFilemetrix as i32,
-                        message: format!("unable to get dataset info of url: {url}, because of filemetrix error: {err}"),
-                        path: None,
-                        fatal: true,
-                    };
-                    tx.send(Ok(BrowseDatasetResponse {
-                        phase: BrowsePhase::PhaseInit as i32,
-                        event: Some(Event::Error(err)),
-                    }))
-                    .await
-                    .ok();
-
-                    return;
-                }
-            };
-            tx.send(Ok(BrowseDatasetResponse {
-                phase: BrowsePhase::PhaseInit as i32,
-                event: Some(Event::DatasetInfo(dataset_info.clone().into())),
-            }))
-            .await
-            .ok();
-
-            tx.send(Ok(BrowseDatasetResponse {
-                phase: BrowsePhase::PhaseBrowsing as i32,
-                event: Some(Event::Progress(BrowseProgress {
-                    files_scanned: 0,
-                    bytes_scanned: 0,
-                    percent: 0,
-                    path: None,
-                })),
-            }))
-            .await
-            .ok();
-
+            // Resolve the file source before announcing the dataset, so the
+            // dataset's `source` tag can report filedb vs datahugger to the UI.
             // Browsing, keep on sending file info of the dataset asynchronously
             // NOTE: here it assume list_files return a stream, this assumption comes from
             // datahugger functionality. For DB might better use another mechanism.
-            let files = match data_source.list_files(&locator).await {
-                Ok(files) => files,
+            let (source, files) = match data_source.list_files(&locator).await {
+                Ok(listed) => listed,
                 Err(err) => {
                     tracing::error!("cannot resolve files from url: {url}");
                     let err = BrowseError {
@@ -302,6 +275,49 @@ impl DatasetService for DataRelayer {
                     return;
                 }
             };
+
+            // TODO:
+            // NOTE: datasets are with versions
+            // while files are with modified/updated timestamps.
+            let mut dataset_info = match data_source.get_dataset_info(&locator).await {
+                Ok(info) => info,
+                Err(err) => {
+                    let err = BrowseError {
+                        code: ErrorCode::UnavailableFilemetrix as i32,
+                        message: format!("unable to get dataset info of url: {url}, because of filemetrix error: {err}"),
+                        path: None,
+                        fatal: true,
+                    };
+                    tx.send(Ok(BrowseDatasetResponse {
+                        phase: BrowsePhase::PhaseInit as i32,
+                        event: Some(Event::Error(err)),
+                    }))
+                    .await
+                    .ok();
+
+                    return;
+                }
+            };
+            dataset_info.tags.insert("source".to_string(), source.to_string());
+
+            tx.send(Ok(BrowseDatasetResponse {
+                phase: BrowsePhase::PhaseInit as i32,
+                event: Some(Event::DatasetInfo(dataset_info.clone().into())),
+            }))
+            .await
+            .ok();
+
+            tx.send(Ok(BrowseDatasetResponse {
+                phase: BrowsePhase::PhaseBrowsing as i32,
+                event: Some(Event::Progress(BrowseProgress {
+                    files_scanned: 0,
+                    bytes_scanned: 0,
+                    percent: 0,
+                    path: None,
+                })),
+            }))
+            .await
+            .ok();
 
             let files_count = Arc::new(AtomicU64::new(0));
             let bytes_count = Arc::new(AtomicU64::new(0));
@@ -468,8 +484,8 @@ impl DatasetService for DataRelayer {
             .ok();
 
             // Browsing, keep on sending file info of the dataset asynchronously
-            let files = match data_source.list_files(&locator).await {
-                Ok(files) => files,
+            let (_source, files) = match data_source.list_files(&locator).await {
+                Ok(listed) => listed,
                 Err(err) => {
                     let err = BrowseError {
                         code: ErrorCode::UnavailableFilemetrix as i32,
