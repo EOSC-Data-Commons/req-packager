@@ -15,10 +15,10 @@ use req_packager::{
         dataset_service_server::DatasetServiceServer, tool_service_server::ToolServiceServer,
     },
     rocrate_gen::{build_rocrate_from_launch_request, VreLaunchRequest},
-    Artifact, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher, FileEntry, HandlerId,
-    LaunchError, LaunchInput, RawToken, RenameName, SearchType, Slot, SlotTyp, SlotValue,
-    TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState, UserId,
-    UserInfo,
+    Artifact, DataRelayer, DatasetLocator, DataSource, Dataplayer, DatasetInfo, Dispatcher,
+    FileEntry, HandlerId, LaunchError, LaunchInput, RawToken, RenameName, SearchType, Slot, SlotTyp,
+    SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState,
+    UserId, UserInfo,
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT},
@@ -102,26 +102,167 @@ impl ProgressManager for NoProgress {
     }
 }
 
-#[async_trait::async_trait]
-impl DataSource for DatahuggerDataSource {
-    async fn get_dataset_info(&self, uuid: &str) -> anyhow::Result<DatasetInfo> {
-        let url = uuid;
-        let info = DatasetInfo {
-            uuid: Uuid::new_v4(),
-            url: url.to_string(),
-            id: "dummy".to_string(),
-            description: "datahugger not yet support dataset metadata harvesting".to_string(),
-            total_files: None,
-            total_size_bytes: None,
-            created_at: None,
-            updated_at: None,
-            tags: HashMap::new(),
+/// The `FileEntry.path` of each filedb row, given as `(file_name, download_url)`
+/// pairs: the file's name, as the warehouse harvested it.
+///
+/// filedb stores no folder for a file (for Dataverse, `file_name` is
+/// `dataFile.filename` without its `directoryLabel`), so the listing is flat.
+/// Two files with the same name in different folders would then share a path,
+/// and the UI would show only one of them. A name that occurs more than once
+/// is therefore put under a folder named after the file's id, the last segment
+/// of its download URL (`618254/data.csv`), which keeps the name itself exact.
+///
+/// TODO: filedb should gain a real `path` column that, like datahugger, is a
+/// path relative to the dataset root, so that the filedb listing is laid out
+/// exactly the same as the datahugger one.
+fn filedb_file_paths(rows: &[(&str, &str)]) -> Vec<String> {
+    let names: Vec<String> = rows
+        .iter()
+        .map(|(file_name, download_url)| filedb_file_name(file_name, download_url))
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in &names {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    names
+        .iter()
+        .zip(rows)
+        .map(|(name, (_, download_url))| {
+            if counts[name.as_str()] > 1 {
+                format!("{}/{name}", file_name_from_download_url(download_url))
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+/// A filedb row's `file_name`. A blank one, or one that is itself a URL, falls
+/// back to the last segment of `download_url`: a URL in `FileEntry.path` makes
+/// the UI render a folder tree (`https:` -> host -> `api` -> ...).
+fn filedb_file_name(file_name: &str, download_url: &str) -> String {
+    let is_url = Url::parse(file_name.trim()).is_ok_and(|url| url.has_host());
+    if file_name.trim().is_empty() || is_url {
+        return file_name_from_download_url(download_url);
+    }
+    file_name.to_string()
+}
+
+/// The last non-empty path segment of a download URL, or the whole string when
+/// it does not parse as a URL.
+fn file_name_from_download_url(download_url: &str) -> String {
+    let Ok(url) = Url::parse(download_url) else {
+        return download_url.to_string();
+    };
+    let Some(mut segments) = url.path_segments() else {
+        return download_url.to_string();
+    };
+    segments
+        .rfind(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| download_url.to_string())
+}
+
+impl DatahuggerDataSource {
+    /// Query filedb for a record's files by its `record_identifier` and optional
+    /// `harvest_url`. Returns `None` when filedb has no row (so the caller can
+    /// fall back), and an error when the database itself failed.
+    async fn query_record_files(
+        &self,
+        record_identifier: &str,
+        harvest_url: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<FileEntry>>> {
+        #[derive(Debug, sqlx::FromRow)]
+        struct RecordFile {
+            file_name: String,
+            download_url: String,
+            file_type: Option<String>,
+            file_size: Option<i64>,
+            checksum_type: Option<String>,
+            checksum_value: Option<String>,
+            updated_at: OffsetDateTime,
+        }
+
+        let rows = match harvest_url {
+            Some(harvest_url) => {
+                sqlx::query_as::<_, RecordFile>(
+                    r#"
+                    SELECT
+                        file_name,
+                        download_url,
+                        file_type,
+                        file_size,
+                        checksum_type::text AS checksum_type,
+                        checksum_value,
+                        updated_at
+                    FROM record_files
+                    WHERE record_identifier = $1 AND harvest_url = $2
+                    "#,
+                )
+                .bind(record_identifier)
+                .bind(harvest_url)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, RecordFile>(
+                    r#"
+                    SELECT
+                        file_name,
+                        download_url,
+                        file_type,
+                        file_size,
+                        checksum_type::text AS checksum_type,
+                        checksum_value,
+                        updated_at
+                    FROM record_files
+                    WHERE record_identifier = $1
+                    "#,
+                )
+                .bind(record_identifier)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
-        Ok(info)
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        // filedb has no path column, only the file's name (see `filedb_file_paths`).
+        let paths = filedb_file_paths(
+            &rows
+                .iter()
+                .map(|r| (r.file_name.as_str(), r.download_url.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let files: Vec<FileEntry> = rows
+            .into_iter()
+            .zip(paths)
+            .map(|(r, path)| {
+                FileEntry {
+                    download_url: Some(r.download_url),
+                    path,
+                    is_dir: false,
+                    size_bytes: r.file_size.unwrap_or(0) as u64,
+                    mime_type: r.file_type,
+                    checksum: r.checksum_value,
+                    // XXX: should make the name consistent
+                    modified_at: DateTime::<Utc>::from_timestamp(
+                        r.updated_at.unix_timestamp(),
+                        r.updated_at.nanosecond(),
+                    )
+                    .unwrap(),
+                }
+            })
+            .collect();
+
+        Ok(Some(files))
     }
 
-    async fn list_files(&self, uuid: &str) -> anyhow::Result<BoxStream<'static, FileEntry>> {
-        // `select * from record_files rf where record_identifier = '10.17026/AR/0KCPYB' order by rf.file_type desc`
+    /// Crawl the dataset from the source through datahugger, as the last-resort
+    /// fallback when filedb does not know the record.
+    async fn crawl_files_by_url(&self, url: &str) -> anyhow::Result<BoxStream<'static, FileEntry>> {
         let user_agent = format!(
             "datahugger-over-eosc-coordinator/{}",
             env!("CARGO_PKG_VERSION")
@@ -145,77 +286,73 @@ impl DataSource for DatahuggerDataSource {
             .default_headers(headers)
             .use_native_tls()
             .build()?;
-        let mut url = uuid.to_string();
+        let mut url = url.to_string();
         if url.starts_with("https://doi.org/") {
             let doi = url.trim_start_matches("https://doi.org/");
             url = resolve_doi_to_url(&client, doi, true)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
-        #[derive(Debug)]
-        struct RecordFile {
-            download_url: String,
-            file_type: Option<String>,
-            file_size: Option<i64>,
-            checksum_type: Option<String>,
-            checksum_value: Option<String>,
-            updated_at: OffsetDateTime,
-        }
-        match resolve(&url).await {
-            Ok(ds) => {
-                let mp = NoProgress;
-                let files = ds
-                    .crawl_file(&client, mp)
-                    // TODO: I need log on error cases on the server.
-                    .filter_map(|f| async move { f.ok() })
-                    .boxed();
-                Ok(files)
-            }
-            // NOTE: (jyu) fallback to filedb, this should revert with the datahugger fetch.
-            // Should go to fileDB first and then goes to datahugger for the latest update.
-            Err(err) => {
-                eprintln!("resolve failed, fallback to DB: {:?}", err);
+        let mp = NoProgress;
 
-                let rows = sqlx::query_as!(
-                    RecordFile,
-                    r#"
-                    SELECT 
-                        download_url, 
-                        file_type, 
-                        file_size, 
-                        checksum_type::text as "checksum_type?",
-                        checksum_value,
-                        updated_at
-                    FROM record_files
-                    WHERE record_identifier = $1
-                    "#,
-                    uuid
-                )
-                .fetch_all(&self.pool)
-                .await?;
+        let ds = resolve(&url).await.expect("datahugger not able to fetch");
+        let files = ds
+            .crawl_file(&client, mp)
+            // TODO: I need log on error cases on the server.
+            .filter_map(|f| async move { f.ok() })
+            .boxed();
+        Ok(files)
+    }
+}
 
-                // Convert DB rows
-                let items: Vec<FileEntry> = rows
-                    .into_iter()
-                    .map(|r| FileEntry {
-                        download_url: Some(r.download_url.clone()),
-                        path: r.download_url, // XXX: no path stored
-                        is_dir: false,
-                        size_bytes: r.file_size.unwrap_or(0) as u64,
-                        mime_type: r.file_type,
-                        checksum: r.checksum_value,
-                        // XXX: should make the name consistent
-                        modified_at: DateTime::<Utc>::from_timestamp(
-                            r.updated_at.unix_timestamp(),
-                            r.updated_at.nanosecond(),
-                        )
-                        .unwrap(),
-                    })
-                    .collect();
+#[async_trait::async_trait]
+impl DataSource for DatahuggerDataSource {
+    async fn get_dataset_info(&self, locator: &DatasetLocator) -> anyhow::Result<DatasetInfo> {
+        let url = locator.url.clone();
+        let info = DatasetInfo {
+            uuid: Uuid::new_v4(),
+            url,
+            id: "dummy".to_string(),
+            description: "datahugger not yet support dataset metadata harvesting".to_string(),
+            total_files: None,
+            total_size_bytes: None,
+            created_at: None,
+            updated_at: None,
+            tags: HashMap::new(),
+        };
+        Ok(info)
+    }
 
-                Ok(stream::iter(items).boxed())
+    async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<BoxStream<'static, FileEntry>> {
+        // 1. filedb's unique key for a record: record identifier + harvest endpoint.
+        if let (Some(record_identifier), Some(harvest_url)) = (
+            locator
+                .record_identifier
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+            locator
+                .harvest_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            if let Some(files) = self.query_record_files(record_identifier, Some(harvest_url)).await? {
+                return Ok(stream::iter(files).boxed());
             }
         }
+
+        // 2. filedb keyed by the record identifier alone — for doi.org URLs that
+        // is the bare DOI, otherwise the URL as sent.
+        let record_key = locator
+            .url
+            .strip_prefix("https://doi.org/")
+            .or_else(|| locator.url.strip_prefix("http://doi.org/"))
+            .unwrap_or(locator.url.as_str());
+        if let Some(files) = self.query_record_files(record_key, None).await? {
+            return Ok(stream::iter(files).boxed());
+        }
+
+        // 3. last resort: crawl the source through datahugger.
+        self.crawl_files_by_url(&locator.url).await
     }
 }
 
