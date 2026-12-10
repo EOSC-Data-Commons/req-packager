@@ -16,9 +16,9 @@ use req_packager::{
     },
     rocrate_gen::{build_rocrate_from_launch_request, VreLaunchRequest},
     Artifact, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher, FileEntry, HandlerId,
-    LaunchError, LaunchInput, RawToken, RenameName, SearchType, Slot, SlotTyp, SlotValue,
-    TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState, UserId,
-    UserInfo,
+    LaunchError, LaunchInput, LaunchOutcome, RawToken, RenameName, SearchType, Slot, SlotTyp,
+    SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState,
+    UserId, UserInfo,
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT},
@@ -557,7 +557,7 @@ impl Dispatcher for MockDispatcher {
         tool: &ToolMeta,
         input: &LaunchInput,
         api_keys: &HashMap<String, String>,
-    ) -> anyhow::Result<Uuid> {
+    ) -> anyhow::Result<LaunchOutcome> {
         // it also relates to the auth problem, who has the access to the vre? who should control
         // the permission of vre. I think it should be the vre provider and somewhere there is a
         // mapping for what eosc user can access which vres. Should this all kept in an auth server
@@ -751,16 +751,27 @@ impl Dispatcher for MockDispatcher {
                 .await
                 .map_err(|e| with_rocrate(format!("failed to parse dispatcher response: {e}")))?;
 
-            #[derive(Debug, Deserialize)]
-            struct TaskResult {
-                url: String,
-            }
-
+            // Mirrors the dispatcher's `public_record` contract:
+            // {task_id, status, stage?, result?, error?}.
+            // `result` is the free-form value the task stored (the launched artifact
+            // on SUCCESS, e.g. {"url": "..."}); `error` is why it failed.
             #[derive(Debug, Deserialize)]
             struct TaskStatus {
                 task_id: String,
                 status: String,
-                result: Option<TaskResult>,
+                #[serde(default)]
+                stage: Option<String>,
+                #[serde(default)]
+                result: Option<JsonValue>,
+                #[serde(default)]
+                error: Option<String>,
+            }
+
+            impl TaskStatus {
+                /// The launched VRE's callback url, when the task produced one.
+                fn callback_url(&self) -> Option<&str> {
+                    self.result.as_ref()?.get("url")?.as_str()
+                }
             }
 
             let dispatcher_task_id = task.task_id;
@@ -804,15 +815,22 @@ impl Dispatcher for MockDispatcher {
 
                 match st {
                     "SUCCESS" => {
-                        let artifact = Artifact::HostedTool {
-                            callback: Url::from_str(
-                                &task_status
-                                    .result
-                                    .map(|result| result.url)
-                                    .unwrap_or("unknown_result".to_string()),
-                            )
-                            .unwrap(),
-                        };
+                        let callback = Url::from_str(
+                            task_status.callback_url().ok_or_else(|| {
+                                with_rocrate(format!(
+                                    "dispatcher reported SUCCESS without a callback url: {:?}",
+                                    task_status.result
+                                ))
+                            })?,
+                        )
+                        .map_err(|e| {
+                            with_rocrate(format!(
+                                "dispatcher returned an invalid callback url {:?}: {e}",
+                                task_status.callback_url()
+                            ))
+                        })?;
+
+                        let artifact = Artifact::HostedTool { callback };
                         let task_handler = TaskHandler {
                             id: HandlerId(task_id),
                             user_id: UserId(uid.to_string()),
@@ -825,12 +843,22 @@ impl Dispatcher for MockDispatcher {
                         let mut db = self.db.write().await;
                         db.entry(task_id).or_insert(task_handler);
 
-                        return Ok(task_id);
+                        return Ok(LaunchOutcome {
+                            task_id,
+                            rocrate: Some(rocrate.clone()),
+                        });
                     }
-                    "FAILURE" => {
-                        return Err(with_rocrate(format!("Task failed: {:?}", task_status.result)));
+                    "FAILURE" | "DESTROYED" => {
+                        let reason = task_status
+                            .error
+                            .as_deref()
+                            .unwrap_or("dispatcher reported no reason");
+                        return Err(with_rocrate(format!("Task failed: {reason}")));
                     }
                     "PENDING" | "PROGRESS" => {
+                        if let Some(stage) = &task_status.stage {
+                            tracing::debug!("task {} stage: {}", task_status.task_id, stage);
+                        }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
@@ -941,7 +969,10 @@ impl Dispatcher for MockDispatcher {
                 let mut db = self.db.write().await;
                 db.entry(task_id).or_insert(task_handler);
 
-                return Ok(task_id);
+                return Ok(LaunchOutcome {
+                    task_id,
+                    rocrate: None,
+                });
             }
 
             let location = resp
@@ -1125,7 +1156,10 @@ impl Dispatcher for MockDispatcher {
             let mut db = self.db.write().await;
             db.entry(task_id).or_insert(task_handler);
 
-            Ok(task_id)
+            Ok(LaunchOutcome {
+                task_id,
+                rocrate: None,
+            })
         } 
     }
 

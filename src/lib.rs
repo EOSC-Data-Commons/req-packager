@@ -1167,6 +1167,15 @@ fn launch_error_to_status(err: anyhow::Error) -> Status {
     Status::internal(message)
 }
 
+/// The result of a successful [`Dispatcher::launch`]: the task id the client polls
+/// for status, plus the RO-Crate that was built and submitted (when the VRE was
+/// launched through the dispatcher, i.e. not the RRP mock path).
+#[derive(Debug, Clone)]
+pub struct LaunchOutcome {
+    pub task_id: Uuid,
+    pub rocrate: Option<serde_json::Value>,
+}
+
 #[async_trait::async_trait]
 pub trait Dispatcher: Send + Sync + 'static {
     // TODO: for all types involved in the inner traits, should use mirror type of grpc type
@@ -1179,7 +1188,7 @@ pub trait Dispatcher: Send + Sync + 'static {
         tool: &ToolMeta,
         input: &LaunchInput,
         api_keys: &HashMap<String, String>,
-    ) -> anyhow::Result<Uuid>;
+    ) -> anyhow::Result<LaunchOutcome>;
     async fn get_artifact(&self, handler_id: &Uuid) -> anyhow::Result<Artifact>;
     /// get status of a tool from its handler id.
     async fn get_state(&self, handler_id: &Uuid) -> anyhow::Result<ToolState>;
@@ -1325,7 +1334,7 @@ impl DataplayerService for Dataplayer {
 
         let api_keys = &req.api_keys;
 
-        let task_id = self
+        let outcome = self
             .dispatcher
             .launch(
                 &grpc_user_info.into(),
@@ -1338,7 +1347,11 @@ impl DataplayerService for Dataplayer {
             .map_err(launch_error_to_status)?;
 
         Ok(Response::new(LaunchToolResponse {
-            handler_id: task_id.to_string(),
+            handler_id: outcome.task_id.to_string(),
+            rocrate: outcome
+                .rocrate
+                .as_ref()
+                .and_then(|crate_| serde_json::to_string(crate_).ok()),
         }))
     }
 
