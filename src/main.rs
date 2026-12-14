@@ -15,10 +15,10 @@ use req_packager::{
         dataset_service_server::DatasetServiceServer, tool_service_server::ToolServiceServer,
     },
     rocrate_gen::{build_rocrate_from_launch_request, VreLaunchRequest},
-    Artifact, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher, FileEntry, HandlerId,
-    LaunchError, LaunchInput, LaunchOutcome, RawToken, RenameName, SearchType, Slot, SlotTyp,
-    SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolSource, ToolState,
-    UserId, UserInfo,
+    Artifact, DataRelayer, DataSource, Dataplayer, DatasetInfo, DatasetLocator, Dispatcher,
+    FileEntry, HandlerId, LaunchError, LaunchInput, LaunchOutcome, RawToken, RenameName,
+    SearchType, Slot, SlotTyp, SlotValue, TaskHandler, ToolDatabase, ToolKind, ToolMeta,
+    ToolSearch, ToolSource, ToolState, UserId, UserInfo,
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT},
