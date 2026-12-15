@@ -324,7 +324,7 @@ impl DataSource for DatahuggerDataSource {
     }
 
     async fn list_files(&self, locator: &DatasetLocator) -> anyhow::Result<(&'static str, BoxStream<'static, FileEntry>)> {
-        // 1. filedb's unique key for a record: record identifier + harvest endpoint.
+        // filedb's unique key for a record: record identifier + harvest endpoint.
         if let (Some(record_identifier), Some(harvest_url)) = (
             locator
                 .record_identifier
@@ -340,18 +340,7 @@ impl DataSource for DatahuggerDataSource {
             }
         }
 
-        // 2. filedb keyed by the record identifier alone — for doi.org URLs that
-        // is the bare DOI, otherwise the URL as sent.
-        let record_key = locator
-            .url
-            .strip_prefix("https://doi.org/")
-            .or_else(|| locator.url.strip_prefix("http://doi.org/"))
-            .unwrap_or(locator.url.as_str());
-        if let Some(files) = self.query_record_files(record_key, None).await? {
-            return Ok((SOURCE_FILEDB, stream::iter(files).boxed()));
-        }
-
-        // 3. last resort: crawl the source through datahugger.
+        // last resort: crawl the source through datahugger.
         Ok((SOURCE_DATAHUGGER, self.crawl_files_by_url(&locator.url).await?))
     }
 }
