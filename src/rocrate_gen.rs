@@ -33,7 +33,7 @@ impl VreType {
     pub fn programming_language(self) -> &'static str {
         match self {
             Self::Galaxy => "https://galaxyproject.org/",
-            Self::Oscar => "https://oscar.vre.eosc-data-commons.eu/",
+            Self::Oscar => "https://oscar.grycap.net/",
             Self::Scipion => "http://scipion.i2pc.es/",
             Self::Binder => "https://jupyter.org/binder/",
             Self::Jupyter => "https://jupyter.org",
@@ -285,7 +285,7 @@ impl<'a> RocrateBuilder<'a> {
 
         for (_, file_entry) in self.request.input.files.clone() {
             has_part.push(json!({
-                "@id": file_entry.download_url,
+                "@id": file_id(&file_entry),
             }));
         }
 
@@ -418,7 +418,7 @@ impl<'a> RocrateBuilder<'a> {
                     "@type": "FormalParameter",
                     "name": &slot.name,
                     "additionalType": &slot.slot_typ,
-                    "required": &slot.is_optional,
+                    "required": !slot.is_optional,
                     "defaultValue": default_value,
                 }))
             } else {
@@ -427,8 +427,44 @@ impl<'a> RocrateBuilder<'a> {
                     "@type": "FormalParameter",
                     "name": &slot.name,
                     "additionalType": &slot.slot_typ,
-                    "required": &slot.is_optional,
+                    "required": !slot.is_optional,
                 }))
+            }
+        }
+    }
+
+    // files mapped to slots: these are the selected input files referenced in
+    // `hasPart` and in each FormalParameter's `defaultValue`. They need a
+    // corresponding File entity in `@graph`, otherwise the Dispatcher omits
+    // them from the payload sent to the VRE.
+    fn add_slot_files(&mut self) {
+        for slot_value in self.request.input.slots.values() {
+            if let SlotValue::File(file_entry) = slot_value {
+                let id = file_id(file_entry);
+
+                let encoding_format = file_entry.mime_type.clone().or_else(|| {
+                    file_entry
+                        .download_url
+                        .as_deref()
+                        .and_then(infer_encoding_format)
+                        .map(str::to_string)
+                });
+
+                let mut entity = json!({
+                    "@id": id,
+                    "@type": "File",
+                    "name": file_entry.path,
+                    "license": {
+                        "@id": "#license-unspecified"
+                    },
+                    "url": file_entry.download_url,
+                });
+
+                if let Some(format) = encoding_format {
+                    entity["encodingFormat"] = json!(format);
+                }
+
+                self.graph.push(entity);
             }
         }
     }
@@ -436,16 +472,29 @@ impl<'a> RocrateBuilder<'a> {
     // pure files: these are files like in cernbox do not need to map to any slots
     fn add_files(&mut self) {
         for (path, file_entry) in &self.request.input.files {
-            self.graph.push(json!({
-                "@id": &file_entry.download_url,
+            let encoding_format = file_entry.mime_type.clone().or_else(|| {
+                file_entry
+                    .download_url
+                    .as_deref()
+                    .and_then(infer_encoding_format)
+                    .map(str::to_string)
+            });
+
+            let mut entity = json!({
+                "@id": file_id(file_entry),
                 "@type": "File",
                 "name": path,
                 "license": {
-                  "@id": "#license-unspecified"
+                    "@id": "#license-unspecified"
                 },
-                "encodingFormat": "text/csv",
-                "url": &file_entry.download_url,
-            }))
+                "url": file_entry.download_url,
+            });
+
+            if let Some(format) = encoding_format {
+                entity["encodingFormat"] = json!(format);
+            }
+
+            self.graph.push(entity);
         }
     }
 
@@ -509,6 +558,7 @@ pub fn build_rocrate_from_launch_request(request: &VreLaunchRequest) -> anyhow::
     // used for mybinder tool.
     builder.add_dataset_entity();
     builder.add_formal_parameters();
+    builder.add_slot_files();
     builder.add_files();
     builder.add_tool_metadata_entity();
     builder.add_supporting_entities();
