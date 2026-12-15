@@ -56,6 +56,13 @@ message BrowseDatasetRequest {
 
 message BrowseDatasetByUrlRequest {
   string url = 1;
+  // filedb record identifier, when the matchmaker knows it. Together with
+  // `harvest_url` it is filedb's unique key for a record, used by repositories
+  // (DABAR, SwissUbase, DaSCH, ...) that do not key files by the dataset URL.
+  optional string record_identifier = 2;
+  // OAI-PMH harvest endpoint the record identifier belongs to. Only set when
+  // `record_identifier` is set: the identifier is only unique per endpoint.
+  optional string harvest_url = 3;
 }
 
 message BrowseDatasetResponse {
