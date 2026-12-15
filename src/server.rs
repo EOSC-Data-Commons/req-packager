@@ -10,7 +10,7 @@ use req_packager::{
         tool_service_server::{ToolService, ToolServiceServer},
         tool_state, ToolTaskHandler,
     },
-    Artifact, AuthToken, Claims, DataRelayer, DataSource, Dataplayer, DatasetInfo, Dispatcher,
+    Artifact, AuthToken, Claims, DataRelayer, DatasetLocator, DataSource, Dataplayer, DatasetInfo, Dispatcher,
     DispatcherClient, FileEntry, HandlerId, InfoRequest, LaunchInput, LaunchOutcome, LaunchRequset,
     RawToken, TaskHandler, ToolDatabase, ToolKind, ToolMeta, ToolSearch, ToolRegistryClient,
     ToolSource, ToolState, UserId, UserInfo, Value,
